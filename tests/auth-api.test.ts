@@ -11,20 +11,26 @@ vi.mock('@/lib/session', () => ({
     s?.role === 'admin' && Boolean(s?.userId),
 }))
 
-// Mock the User lookup resolveSession does to enforce bans. Default: not banned.
+// Mock the User lookup resolveSession does to enforce bans, and the stamp
+// revokeAllSessions writes. Default: not banned.
 const mockUserFindUnique = vi.fn()
+const mockUserUpdateMany = vi.fn()
 vi.mock('@/lib/db', () => ({
   prisma: {
-    user: { findUnique: (...a: unknown[]) => mockUserFindUnique(...a) },
+    user: {
+      findUnique: (...a: unknown[]) => mockUserFindUnique(...a),
+      updateMany: (...a: unknown[]) => mockUserUpdateMany(...a),
+    },
   },
 }))
 
 // Import AFTER the mock is registered.
-const { requireUser, requireAdmin } = await import('@/lib/auth-api')
+const { requireUser, requireAdmin, revokeAllSessions } = await import('@/lib/auth-api')
 
 beforeEach(() => {
   mockGetSession.mockReset()
   mockUserFindUnique.mockReset()
+  mockUserUpdateMany.mockReset()
   // Default: an authenticated session's user is not banned.
   mockUserFindUnique.mockResolvedValue({ disabledAt: null })
 })
@@ -135,5 +141,60 @@ describe('ban enforcement (resolveSession re-fetch)', () => {
     const res = await requireUser()
     expect(res).not.toBeInstanceOf(Response)
     expect((res as SessionData).role).toBe('admin')
+  })
+})
+
+describe('session revocation (User.sessionsValidAfter)', () => {
+  // The cookie is a sealed value with no server-side record, so "log out
+  // everywhere" is a per-user timestamp: any cookie signed at or before it is
+  // refused. These pin the comparison from both sides.
+  const revokedAt = new Date('2026-11-27T00:00:00.000Z')
+  const cookie = { userId: 'u1', provider: 'dingtalk' as const, role: 'admin' as const }
+
+  it('refuses a cookie signed before the revocation', async () => {
+    mockGetSession.mockResolvedValue({ ...cookie, issuedAt: revokedAt.getTime() - 1000 })
+    mockUserFindUnique.mockResolvedValue({ role: 'admin', disabledAt: null, sessionsValidAfter: revokedAt })
+    const res = await requireAdmin()
+    expect(res).toBeInstanceOf(Response)
+    expect((res as Response).status).toBe(401)
+  })
+
+  it('refuses a cookie signed in the very millisecond of the revocation', async () => {
+    mockGetSession.mockResolvedValue({ ...cookie, issuedAt: revokedAt.getTime() })
+    mockUserFindUnique.mockResolvedValue({ role: 'admin', disabledAt: null, sessionsValidAfter: revokedAt })
+    expect((await requireAdmin()) as Response).toBeInstanceOf(Response)
+  })
+
+  it('admits a cookie signed after the revocation (a fresh login)', async () => {
+    mockGetSession.mockResolvedValue({ ...cookie, issuedAt: revokedAt.getTime() + 1000 })
+    mockUserFindUnique.mockResolvedValue({ role: 'admin', disabledAt: null, sessionsValidAfter: revokedAt })
+    const res = await requireAdmin()
+    expect(res).not.toBeInstanceOf(Response)
+  })
+
+  it('refuses a cookie that carries no issuedAt whenever a revocation is on record', async () => {
+    // Nothing signs a cookie without issuedAt any more, so such a value is
+    // older than the field itself: treat it as the oldest possible cookie.
+    mockGetSession.mockResolvedValue({ ...cookie })
+    mockUserFindUnique.mockResolvedValue({ role: 'admin', disabledAt: null, sessionsValidAfter: revokedAt })
+    expect((await requireAdmin()) as Response).toBeInstanceOf(Response)
+  })
+
+  it('admits a cookie without issuedAt when the user was never logged out', async () => {
+    mockGetSession.mockResolvedValue({ ...cookie })
+    mockUserFindUnique.mockResolvedValue({ role: 'admin', disabledAt: null, sessionsValidAfter: null })
+    const res = await requireAdmin()
+    expect(res).not.toBeInstanceOf(Response)
+  })
+
+  it('revokeAllSessions stamps the user with the current instant', async () => {
+    const before = Date.now()
+    await revokeAllSessions('u1')
+    const [args] = mockUserUpdateMany.mock.calls[0] as unknown as [
+      { where: { id: string }; data: { sessionsValidAfter: Date } },
+    ]
+    expect(args.where).toEqual({ id: 'u1' })
+    expect(args.data.sessionsValidAfter.getTime()).toBeGreaterThanOrEqual(before)
+    expect(args.data.sessionsValidAfter.getTime()).toBeLessThanOrEqual(Date.now())
   })
 })

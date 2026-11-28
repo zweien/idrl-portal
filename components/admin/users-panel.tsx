@@ -14,7 +14,7 @@ import { PersonPicker } from '@/components/admin/person-picker'
 import { useUsers, usePersonnel, updateUser } from '@/lib/api'
 import { useAuth } from '@/lib/auth-context'
 import { useSWRConfig } from 'swr'
-import { ShieldCheck, ShieldOff, Ban, RotateCcw } from 'lucide-react'
+import { ShieldCheck, ShieldOff, Ban, RotateCcw, LogOut } from 'lucide-react'
 
 const providerLabels: Record<string, string> = {
   authentik: 'Authentik',
@@ -65,12 +65,23 @@ export function UsersPanel() {
     }
   }
 
+  const handleRevokeSessions = async (id: string) => {
+    setError('')
+    if (!confirm('确定让此账号在所有设备上立即下线？对方需要重新登录。')) return
+    try {
+      await updateUser(id, { revokeSessions: true })
+      refresh()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'unknown')
+    }
+  }
+
   return (
     <div className="rounded-lg border border-border bg-card">
       <div className="px-4 py-3 border-b border-border">
         <p className="text-sm font-medium">用户管理</p>
         <p className="text-xs text-muted-foreground mt-0.5">
-          管理登录账号的角色（管理员/成员）、关联人员与封禁状态。为防止锁死，不能修改自己的角色或封禁自己。
+          管理登录账号的角色（管理员/成员）、关联人员、封禁状态与登录会话。为防止锁死，不能修改自己的角色或封禁自己。
         </p>
       </div>
       {error && <div className="px-4 py-2 border-b border-border bg-[rgb(var(--destructive-rgb)/0.05)] text-xs text-destructive">{error}</div>}
@@ -137,6 +148,15 @@ export function UsersPanel() {
                         )}
                       </td>
                       <td className="py-2 px-3 text-right">
+                        <Button
+                          variant="ghost" size="sm"
+                          className="h-7 gap-1 text-xs"
+                          disabled={isSelf}
+                          onClick={() => handleRevokeSessions(u.id)}
+                          title={isSelf ? '要下线自己的所有设备，请使用退出登录' : '让此账号的所有登录失效'}
+                        >
+                          <LogOut className="h-3.5 w-3.5" />下线
+                        </Button>
                         <Button
                           variant="ghost" size="sm"
                           className="h-7 gap-1 text-xs"

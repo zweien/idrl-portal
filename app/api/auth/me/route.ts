@@ -1,16 +1,19 @@
 import { NextResponse } from 'next/server'
-import { getSession, isAuthenticated } from '@/lib/session'
+import { requireUser } from '@/lib/auth-api'
 
 /**
  * GET /api/auth/me
- * Returns the current user identity from the server-side session, so the
- * client (AuthProvider) can hydrate after an SSO login that only set the
- * iron-session cookie. Replaces the legacy sessionStorage-only source of
- * truth for the client.
+ * Returns the current user identity so the client (AuthProvider) can hydrate
+ * after an SSO login that only set the iron-session cookie. Replaces the
+ * legacy sessionStorage-only source of truth for the client.
+ *
+ * Resolved exactly like every protected API — live DB role, ban and session
+ * revocation included — instead of echoing the cookie: a banned user must not
+ * hydrate as "logged in", nor a demoted admin as `role: 'admin'`.
  */
 export async function GET() {
-  const session = await getSession()
-  if (!isAuthenticated(session)) {
+  const session = await requireUser()
+  if (session instanceof NextResponse) {
     return NextResponse.json({ user: null })
   }
   return NextResponse.json({

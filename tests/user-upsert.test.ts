@@ -46,6 +46,7 @@ beforeAll(async () => {
       "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
       "updatedAt" DATETIME NOT NULL,
       "disabledAt" DATETIME,
+      "sessionsValidAfter" DATETIME,
       CONSTRAINT "User_personId_fkey" FOREIGN KEY ("personId") REFERENCES "Person" ("id") ON DELETE RESTRICT ON UPDATE CASCADE
     );
     CREATE UNIQUE INDEX "User_provider_externalId_key" ON "User"("provider", "externalId");

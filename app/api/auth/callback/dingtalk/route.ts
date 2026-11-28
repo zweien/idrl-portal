@@ -1,6 +1,7 @@
 import { NextResponse, type NextRequest } from 'next/server'
 import { exchangeDingTalkCode, fetchDingTalkUserInfo, getRequestOrigin } from '@/lib/dingtalk'
 import { signInDingTalkUser } from '@/lib/dingtalk-identity'
+import { DINGTALK_STATE_COOKIE_NAME } from '@/lib/session'
 
 const LOGIN_ERROR_URL = '/login?error=dingtalk_failed'
 const LOGIN_DISABLED_URL = '/login?error=disabled'
@@ -24,7 +25,7 @@ export async function GET(req: NextRequest) {
   const state = searchParams.get('state')
 
   // 1. CSRF: state must match the cookie we set at login.
-  const cookieState = req.cookies.get('dingtalk_oauth_state')?.value
+  const cookieState = req.cookies.get(DINGTALK_STATE_COOKIE_NAME)?.value
   if (!code || !state || state !== cookieState) {
     return NextResponse.redirect(new URL(LOGIN_ERROR_URL, getRequestOrigin(req)))
   }
@@ -53,7 +54,7 @@ export async function GET(req: NextRequest) {
     }
 
     const res = NextResponse.redirect(new URL('/dashboard', origin))
-    res.cookies.delete('dingtalk_oauth_state')
+    res.cookies.delete(DINGTALK_STATE_COOKIE_NAME)
     return res
   } catch (e) {
     console.error('dingtalk callback failed:', e)

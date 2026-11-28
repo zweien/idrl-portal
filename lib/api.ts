@@ -365,7 +365,13 @@ export function useUsers() {
 
 export async function updateUser(
   id: string,
-  patch: { role?: 'admin' | 'member'; personId?: string | null; disabled?: boolean },
+  patch: {
+    role?: 'admin' | 'member'
+    personId?: string | null
+    disabled?: boolean
+    /** Refuse every session cookie of this account from now on (all devices). */
+    revokeSessions?: boolean
+  },
 ) {
   const r = await fetch(`/api/users/${id}`, {
     method: 'PATCH',

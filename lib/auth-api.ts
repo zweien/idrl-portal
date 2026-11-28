@@ -7,16 +7,18 @@ import type { ApiScope } from '@/lib/types'
 
 /**
  * Resolve the current session and, for human (cookie) sessions, re-fetch the
- * User row to enforce BOTH the soft ban AND the current role:
+ * User row to enforce the soft ban, session revocation AND the current role:
  *   - a user whose `disabledAt` is set cannot use protected APIs even if their
  *     session cookie hasn't expired (7-day TTL);
+ *   - a cookie signed before `sessionsValidAfter` was stamped (logout / forced
+ *     logout) is refused, wherever that copy of it lives;
  *   - the returned session's `role` reflects the DB's current value, so a user
  *     demoted (or promoted) by another admin is authorized by their LIVE role,
  *     not the stale value baked into the cookie at login.
  *
  * API-key sessions (userId `apikey:...`) are not backed by a User row and skip
  * this check. Returns a (possibly role-refreshed) session, or a 401 when
- * unauthenticated/banned.
+ * unauthenticated/banned/revoked.
  */
 async function resolveSession(): Promise<SessionData | NextResponse> {
   const session = await getSession()
@@ -27,7 +29,7 @@ async function resolveSession(): Promise<SessionData | NextResponse> {
   if (session.userId && !session.userId.startsWith('apikey:')) {
     const user = await prisma.user.findUnique({
       where: { id: session.userId },
-      select: { role: true, disabledAt: true },
+      select: { role: true, disabledAt: true, sessionsValidAfter: true },
     })
     if (!user) {
       // The session's userId no longer exists — reachable when a backup
@@ -46,6 +48,12 @@ async function resolveSession(): Promise<SessionData | NextResponse> {
       // reject again). Destroying it would need a real session object; skip to
       // keep this path cheap and avoid a second getSession round-trip.
       return NextResponse.json({ error: 'disabled' }, { status: 401 })
+    }
+    // Revoked before this cookie was signed. A cookie with no issuedAt is
+    // older than the field itself → treated as the oldest possible, i.e.
+    // refused whenever a revocation is on record (fail closed).
+    if (user.sessionsValidAfter && (session.issuedAt ?? 0) <= user.sessionsValidAfter.getTime()) {
+      return NextResponse.json({ error: 'unauthorized' }, { status: 401 })
     }
     // Authorize by the live role. If the DB role differs from the cookie
     // (another admin demoted/promoted this user), use the DB value so
@@ -81,6 +89,21 @@ export async function requireAdmin(): Promise<SessionData | NextResponse> {
     return NextResponse.json({ error: 'forbidden' }, { status: 403 })
   }
   return session
+}
+
+/**
+ * Invalidate every session of `userId`, including copies that were stolen and
+ * never logged out. Cookies are stateless (sealed, never stored server-side),
+ * so the one revocation point is this per-user timestamp: resolveSession
+ * refuses any cookie whose issuedAt is at or before it. updateMany (not
+ * update) so a row that has since disappeared — a restore can remove it —
+ * does not turn a logout into a 500.
+ */
+export async function revokeAllSessions(userId: string): Promise<void> {
+  await prisma.user.updateMany({
+    where: { id: userId },
+    data: { sessionsValidAfter: new Date() },
+  })
 }
 
 type ApiKeyResolve =

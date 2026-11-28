@@ -1,5 +1,6 @@
 import { NextResponse, type NextRequest } from 'next/server'
 import { buildAuthentikAuthorizeUrl, getAuthentikConfig, getRequestOrigin } from '@/lib/authentik'
+import { AUTHENTIK_STATE_COOKIE_NAME } from '@/lib/session'
 import { randomBytes } from 'crypto'
 
 /**
@@ -20,7 +21,7 @@ export async function GET(req: NextRequest) {
   const url = await buildAuthentikAuthorizeUrl(state, origin)
 
   const res = NextResponse.redirect(url)
-  res.cookies.set('authentik_oauth_state', state, {
+  res.cookies.set(AUTHENTIK_STATE_COOKIE_NAME, state, {
     httpOnly: true,
     sameSite: 'lax',
     secure: process.env.NODE_ENV === 'production',

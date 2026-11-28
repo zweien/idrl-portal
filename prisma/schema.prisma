@@ -107,6 +107,9 @@ model User {
   createdAt   DateTime  @default(now())
   updatedAt   DateTime  @updatedAt
   disabledAt  DateTime? // non-null = banned (cannot log in / call APIs)
+  // Session cookies signed at or before this instant are refused (logout /
+  // admin forced logout). Null = no revocation on record.
+  sessionsValidAfter DateTime?
 
   @@unique([provider, externalId])
 }

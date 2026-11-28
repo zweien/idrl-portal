@@ -12,9 +12,30 @@ export interface SessionData {
   userId?: string
   provider?: AuthProvider
   role?: 'admin' | 'member'
+  /**
+   * When this session was signed (epoch ms). resolveSession compares it with
+   * User.sessionsValidAfter, so a logout (or an admin forcing everyone off an
+   * account) refuses cookies that were issued earlier — including copies that
+   * never left the attacker's browser.
+   */
+  issuedAt?: number
 }
 
-export const SESSION_COOKIE_NAME = 'idrl_session'
+/**
+ * Cookie names carry the `__Host-` prefix in production. Browsers then refuse
+ * the cookie unless it is Secure, Path=/ and host-only (no Domain attribute),
+ * so a compromised sibling subdomain cannot plant a same-name cookie scoped to
+ * the parent domain (cookie tossing → session fixation). The prefix REQUIRES
+ * Secure, which plain-http development cannot set, so dev keeps the bare names.
+ */
+export function hostOnlyCookieName(name: string): string {
+  return process.env.NODE_ENV === 'production' ? `__Host-${name}` : name
+}
+
+export const SESSION_COOKIE_NAME = hostOnlyCookieName('idrl_session')
+/** Short-lived OAuth `state` markers: set by the login routes, read + cleared by the callbacks. */
+export const AUTHENTIK_STATE_COOKIE_NAME = hostOnlyCookieName('authentik_oauth_state')
+export const DINGTALK_STATE_COOKIE_NAME = hostOnlyCookieName('dingtalk_oauth_state')
 
 const DEV_SESSION_SECRET = 'idrl-portal-dev-session-secret-do-not-use-in-prod'
 
@@ -110,11 +131,14 @@ export async function saveSession(data: SessionData): Promise<void> {
   session.userId = data.userId
   session.provider = data.provider
   session.role = data.role
+  session.issuedAt = Date.now()
   await session.save()
 }
 
 /**
- * Destroy the session (log out). Removes the cookie from the response.
+ * Destroy the session (log out). Removes the cookie from the response. The
+ * sealed value itself stays valid until it expires — callers that need real
+ * revocation also call revokeAllSessions (lib/auth-api).
  */
 export async function destroySession(): Promise<void> {
   const session = await getSession()

@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { exchangeAuthentikCode, fetchAuthentikUserInfo, getRequestOrigin } from '@/lib/authentik'
-import { saveSession } from '@/lib/session'
+import { saveSession, AUTHENTIK_STATE_COOKIE_NAME } from '@/lib/session'
 import { prisma } from '@/lib/db'
 import { logAction } from '@/lib/audit'
 
@@ -22,7 +22,7 @@ export async function GET(req: NextRequest) {
   const state = searchParams.get('state')
 
   // 1. CSRF: state must match the cookie we set at login.
-  const cookieState = req.cookies.get('authentik_oauth_state')?.value
+  const cookieState = req.cookies.get(AUTHENTIK_STATE_COOKIE_NAME)?.value
   if (!code || !state || state !== cookieState) {
     return NextResponse.redirect(new URL(LOGIN_ERROR_URL, getRequestOrigin(req)))
   }
@@ -81,7 +81,7 @@ export async function GET(req: NextRequest) {
     })
 
     const res = NextResponse.redirect(new URL('/dashboard', getRequestOrigin(req)))
-    res.cookies.delete('authentik_oauth_state')
+    res.cookies.delete(AUTHENTIK_STATE_COOKIE_NAME)
     return res
   } catch (e) {
     console.error('authentik callback failed:', e)

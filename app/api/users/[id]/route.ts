@@ -7,10 +7,12 @@ import { safeErrorResponse } from '@/lib/safe-error'
 
 /**
  * PATCH /api/users/:id — edit a login account. Admin-only. Body (all optional):
- *   { role?: 'admin' | 'member', personId?: string | null, disabled?: boolean }
+ *   { role?: 'admin' | 'member', personId?: string | null, disabled?: boolean,
+ *     revokeSessions?: boolean }
  *
  * Self-protection: an admin cannot demote or ban themselves (would risk
- * lockout). Changing your own personId link is allowed (it's not a privilege).
+ * lockout). Changing your own personId link is allowed (it's not a privilege),
+ * and so is revoking your own sessions — that is exactly what logout does.
  */
 export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const __csrf = assertSameOrigin(req)
@@ -19,7 +21,7 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
   if (auth instanceof NextResponse) return auth
 
   const { id } = await params
-  let body: { role?: string; personId?: string | null; disabled?: boolean }
+  let body: { role?: string; personId?: string | null; disabled?: boolean; revokeSessions?: boolean }
   try {
     body = await req.json()
   } catch {
@@ -40,6 +42,7 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
     role?: string
     personId?: string | null
     disabledAt?: Date | null
+    sessionsValidAfter?: Date
   } = {}
 
   if (body.role !== undefined) {
@@ -64,6 +67,17 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
     data.disabledAt = body.disabled ? new Date() : null
   }
 
+  if (body.revokeSessions !== undefined) {
+    // Strict boolean, same as `disabled`. `false` is a no-op — sessions cannot
+    // be "un-revoked", the user simply signs in again.
+    if (typeof body.revokeSessions !== 'boolean') {
+      return NextResponse.json({ error: 'revokeSessions must be a boolean' }, { status: 400 })
+    }
+    // Every cookie signed at or before this instant is refused from now on,
+    // on all of the account's devices (lib/auth-api resolveSession).
+    if (body.revokeSessions) data.sessionsValidAfter = new Date()
+  }
+
   try {
     await prisma.user.update({ where: { id }, data })
   } catch (e) {
@@ -76,6 +90,7 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
   if (data.role) changes.push(`role→${data.role}`)
   if (data.disabledAt !== undefined) changes.push(data.disabledAt ? '封禁' : '解封')
   if (data.personId !== undefined) changes.push(`person→${data.personId ?? 'null'}`)
+  if (data.sessionsValidAfter) changes.push('强制下线')
   void logAction({
     ...actorFromAuth(auth),
     action: 'user.update', targetType: 'user', targetId: id,
