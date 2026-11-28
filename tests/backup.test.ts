@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest'
 import Database from 'better-sqlite3'
 import { join } from 'node:path'
-import { mkdtempSync, readdirSync, existsSync } from 'node:fs'
+import { mkdtempSync, readdirSync, existsSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { removeTempDir } from './helpers/temp-dir'
 
@@ -16,8 +16,8 @@ import { removeTempDir } from './helpers/temp-dir'
 const tmpDir = mkdtempSync(join(tmpdir(), 'idrl-backup-'))
 const tmpDbPath = join(tmpDir, 'db.sqlite')
 // Build a minimal but real SQLite DB with a Person table + the
-// _prisma_migrations table (so restoreFromFile's validation passes). We don't
-// copy the dev DB — it's gitignored and absent in CI.
+// _prisma_migrations table (so saveUploadedBackup's validation passes). We
+// don't copy the dev DB — it's gitignored and absent in CI.
 {
   const seed = new Database(tmpDbPath)
   seed.exec(`
@@ -41,10 +41,16 @@ const tmpDbPath = join(tmpDir, 'db.sqlite')
       id TEXT NOT NULL PRIMARY KEY,
       role TEXT NOT NULL DEFAULT 'member',
       disabledAt TEXT,
+      sessionsValidAfter TEXT,
       personId TEXT REFERENCES Person(id),
       provider TEXT,
       externalId TEXT,
       UNIQUE (provider, externalId)
+    );
+    CREATE TABLE AuditLog (
+      id TEXT NOT NULL PRIMARY KEY,
+      action TEXT NOT NULL,
+      createdAt TEXT NOT NULL
     );
     PRAGMA foreign_keys = ON;
     INSERT INTO ApiKey (id, keyHash, revokedAt) VALUES ('k1', 'h1', NULL);
@@ -56,6 +62,11 @@ const tmpDbPath = join(tmpDir, 'db.sqlite')
   seed.close()
 }
 process.env.DATABASE_URL = `file:${tmpDbPath}`
+// Backups are written to a temp dir too. The default (prisma/backups) holds
+// the developer's real local backups, and this suite creates, prunes and
+// deletes files there — pointed at the default it wiped every backup-* file.
+const backupDir = join(tmpDir, 'backups')
+process.env.BACKUPS_DIR = backupDir
 
 // Mock @/lib/db: stub prisma (so readKeepCount doesn't hit a real Prisma client)
 // while exposing a REAL ensureWalMode bound to the temp DB path, so the
@@ -75,29 +86,14 @@ vi.mock('@/lib/db', () => ({
   },
 }))
 
-const { isValidBackupName, createBackup, listBackups, pruneBackups, deleteBackup, restoreBackup } =
+const { isValidBackupName, createBackup, listBackups, pruneBackups, deleteBackup, restoreBackup, saveUploadedBackup } =
   await import('@/lib/backup')
 
 beforeAll(() => {
-  // Point BACKUP_DIR at our temp dir by creating it; the module reads
-  // process.cwd()/prisma/backups at call time, so we ensure that dir exists
-  // and clean it before/after. To stay hermetic we instead rely on the temp DB
-  // for createBackup (which uses DATABASE_URL), and the backups land in the
-  // real cwd/prisma/backups — we clean those up in afterAll.
+  // Nothing to arrange: both the DB and the backups dir live under tmpDir.
 })
 
 afterAll(() => {
-  // Clean any backups this test created in the real backups dir.
-  try {
-    const dir = join(process.cwd(), 'prisma', 'backups')
-    if (existsSync(dir)) {
-      for (const f of readdirSync(dir)) {
-        if (f.startsWith('backup-') || f.startsWith('upload-')) {
-          try { require('node:fs').unlinkSync(join(dir, f)) } catch { /* */ }
-        }
-      }
-    }
-  } catch { /* */ }
   removeTempDir(tmpDir)
 })
 
@@ -106,6 +102,7 @@ describe('backup filename validation', () => {
     expect(isValidBackupName('backup-20260720T030000-auto.sqlite')).toBe(true)
     expect(isValidBackupName('backup-20260720T030000-manual.sqlite')).toBe(true)
     expect(isValidBackupName('backup-20260720T030000-pre-restore.sqlite')).toBe(true)
+    expect(isValidBackupName('backup-20260720T030000-upload.sqlite')).toBe(true)
   })
 
   it('rejects malformed / path-traversal names', () => {
@@ -122,7 +119,7 @@ describe('backup file operations (against a temp DB copy)', () => {
     expect(info.filename).toMatch(/^backup-\d{8}T\d{6}-manual\.sqlite$/)
     expect(info.sizeKb).toBeGreaterThan(0)
     // The backup file is a real SQLite DB.
-    const dir = join(process.cwd(), 'prisma', 'backups')
+    const dir = backupDir
     const db = new Database(join(dir, info.filename), { readonly: true })
     const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[]
     db.close()
@@ -154,7 +151,7 @@ describe('backup file operations (against a temp DB copy)', () => {
 
   it('deleteBackup removes a file', async () => {
     const info = await createBackup('manual')
-    const dir = join(process.cwd(), 'prisma', 'backups')
+    const dir = backupDir
     expect(existsSync(join(dir, info.filename))).toBe(true)
     deleteBackup(info.filename)
     expect(existsSync(join(dir, info.filename))).toBe(false)
@@ -194,7 +191,7 @@ describe('backup file operations (against a temp DB copy)', () => {
     const live = new Database(tmpDbPath)
     live.exec(`
       UPDATE ApiKey SET revokedAt='2026-09-20T00:00:00.000Z' WHERE id='k1';
-      UPDATE User SET role='member' WHERE id='u1';
+      UPDATE User SET role='member', sessionsValidAfter='2026-09-20 12:00:00' WHERE id='u1';
       UPDATE User SET disabledAt=NULL WHERE id='u2';
       INSERT INTO Person (id, name, role, status) VALUES ('p9', 'Carol', '实习生', 'absent');
       INSERT INTO User (id, role, disabledAt, personId)
@@ -212,13 +209,14 @@ describe('backup file operations (against a temp DB copy)', () => {
     // 4. The lifecycle decisions must survive the rollback.
     const after = new Database(tmpDbPath, { readonly: true })
     const key = after.prepare('SELECT revokedAt FROM ApiKey WHERE id = ?').get('k1') as { revokedAt: string | null }
-    const u1 = after.prepare('SELECT role FROM User WHERE id = ?').get('u1') as { role: string }
+    const u1 = after.prepare('SELECT role, sessionsValidAfter FROM User WHERE id = ?').get('u1') as { role: string; sessionsValidAfter: string | null }
     const u2 = after.prepare('SELECT disabledAt FROM User WHERE id = ?').get('u2') as { disabledAt: string | null }
     const u3 = after.prepare('SELECT role, disabledAt, personId FROM User WHERE id = ?').get('u3') as { role: string; disabledAt: string | null; personId: string | null }
     const u0 = after.prepare('SELECT role, disabledAt FROM User WHERE provider = ? AND externalId = ?').get('authentik', 'x9') as { role: string; disabledAt: string | null }
     after.close()
     expect(key.revokedAt).toBe('2026-09-20T00:00:00.000Z') // revoked key stays revoked
-    expect(u1.role).toBe('member')                          // demotion stays applied
+    expect(u1.role).toBe('member')                          // demotion stays applied…
+    expect(u1.sessionsValidAfter).toBe('2026-09-20 12:00:00') // …and so does the session revocation (the backup predates both)
     expect(u2.disabledAt).toBeNull()                        // unban stays applied
     expect(u3).not.toBeNull()                               // post-backup user is re-inserted…
     expect(u3.disabledAt).toBe('2026-09-25T00:00:00.000Z')  // …with its ban intact…
@@ -226,5 +224,94 @@ describe('backup file operations (against a temp DB copy)', () => {
     // …and the recreated login identity's demotion+ban land on the restored row
     expect(u0.role).toBe('member')
     expect(u0.disabledAt).toBe('2026-09-26T00:00:00.000Z')
+  })
+
+  it('restoreBackup neutralises rows that exist ONLY in the restored DB (planted key / planted admin)', async () => {
+    // An upload is chosen by whoever uploads it. A DB carrying a key whose
+    // plaintext its author knows, or a ready-made admin account for their own
+    // login, would otherwise hand out access no admin here approved — and keep
+    // doing so after the uploader is banned. The pre-restore snapshot is the
+    // record of what this install actually issued; anything else is not trusted.
+    const live = new Database(tmpDbPath)
+    live.exec(`
+      INSERT INTO ApiKey (id, keyHash, revokedAt) VALUES ('k-rogue', 'planted-hash', NULL);
+      INSERT INTO User (id, role, disabledAt, personId, provider, externalId) VALUES
+        ('u-rogue', 'admin', NULL, NULL, 'dingtalk', 'attacker-unionid'),
+        ('u-honest', 'member', NULL, NULL, 'dingtalk', 'someone-else');
+    `)
+    live.close()
+    // …the file an insider would upload, carrying those rows:
+    const planted = await createBackup('manual')
+    // Live — and so the next pre-restore snapshot — has never heard of them.
+    const clean = new Database(tmpDbPath)
+    clean.exec("DELETE FROM ApiKey WHERE id='k-rogue'; DELETE FROM User WHERE id IN ('u-rogue', 'u-honest');")
+    clean.close()
+    await restoreBackup(planted.filename)
+    const after = new Database(tmpDbPath, { readonly: true })
+    const key = after.prepare('SELECT revokedAt FROM ApiKey WHERE id = ?').get('k-rogue') as { revokedAt: string | null }
+    const rogue = after.prepare('SELECT role FROM User WHERE id = ?').get('u-rogue') as { role: string }
+    const honest = after.prepare('SELECT role FROM User WHERE id = ?').get('u-honest') as { role: string }
+    after.close()
+    expect(key.revokedAt).not.toBeNull()   // the planted key is dead on arrival…
+    // …stamped in the exact text form Prisma writes (ISO-8601, explicit UTC
+    // offset), so it reads back and sorts like every other DATETIME value.
+    expect(key.revokedAt).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}\+00:00$/)
+    expect(rogue.role).toBe('member')      // the planted admin is demoted…
+    expect(honest.role).toBe('member')     // …while an ordinary member is left alone
+  })
+
+  it('restoreBackup carries the audit trail forward instead of rolling it back', async () => {
+    // A restore replaces AuditLog with the backup's rows — erasing every
+    // record made between the backup and the restore. The pre-restore snapshot
+    // still has them; the union must come out intact and unduplicated.
+    const early = new Database(tmpDbPath)
+    early.exec("INSERT INTO AuditLog (id, action, createdAt) VALUES ('a-early', 'news.create', '2026-09-01 00:00:00')")
+    early.close()
+    const old = await createBackup('manual')          // knows a-early, not a-late
+    const later = new Database(tmpDbPath)
+    later.exec("INSERT INTO AuditLog (id, action, createdAt) VALUES ('a-late', 'user.update', '2026-09-20 00:00:00')")
+    later.close()
+    await restoreBackup(old.filename)
+    const after = new Database(tmpDbPath, { readonly: true })
+    const ids = (after.prepare('SELECT id FROM AuditLog ORDER BY id').all() as Array<{ id: string }>).map(r => r.id)
+    after.close()
+    expect(ids).toEqual(['a-early', 'a-late'])
+  })
+})
+
+describe('uploaded backups', () => {
+  const dir = backupDir
+  /** Files still under the staging name — must be none once a call has returned. */
+  const strays = () => readdirSync(dir).filter(f => f.startsWith('upload-'))
+  /** The bytes of a freshly taken backup: a valid upload by construction. */
+  const validUploadBytes = async () => {
+    const snap = await createBackup('manual')
+    return readFileSync(join(dir, snap.filename))
+  }
+
+  it('files a valid upload as a listed backup that retention can prune', async () => {
+    const info = saveUploadedBackup(await validUploadBytes())
+    expect(info.trigger).toBe('upload')
+    expect(info.filename).toMatch(/^backup-\d{8}T\d{6}-upload\.sqlite$/)
+    expect(isValidBackupName(info.filename)).toBe(true)
+    expect(listBackups().map(b => b.filename)).toContain(info.filename)
+    expect(strays()).toEqual([])
+    // Uploads used to be invisible to pruning and piled up forever.
+    pruneBackups(1)
+    expect(listBackups().length).toBeLessThanOrEqual(1)
+  })
+
+  it('rejects a file that is not a database and leaves nothing behind', () => {
+    expect(() => saveUploadedBackup(Buffer.from('definitely not sqlite'))).toThrow(/不是有效的数据库备份/)
+    expect(strays()).toEqual([])
+  })
+
+  it('two uploads inside one second do not overwrite each other', async () => {
+    const bytes = await validUploadBytes()
+    const a = saveUploadedBackup(bytes)
+    const b = saveUploadedBackup(bytes)
+    expect(a.filename).not.toBe(b.filename)
+    expect(existsSync(join(dir, a.filename))).toBe(true)
+    expect(existsSync(join(dir, b.filename))).toBe(true)
   })
 })

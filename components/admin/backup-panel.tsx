@@ -24,13 +24,14 @@ interface BackupInfo {
   filename: string
   sizeKb: number
   createdAt: string
-  trigger: 'auto' | 'manual' | 'pre-restore'
+  trigger: 'auto' | 'manual' | 'pre-restore' | 'upload'
 }
 
 const triggerLabels: Record<BackupInfo['trigger'], string> = {
   auto: '自动',
   manual: '手动',
   'pre-restore': '恢复前',
+  upload: '上传',
 }
 
 async function api<T>(url: string, opts?: RequestInit): Promise<T> {
@@ -117,11 +118,11 @@ export function BackupPanel() {
     try {
       const fd = new FormData()
       fd.append('file', file)
-      const d = await api<{ data: { preRestoreSnapshot: string } }>('/api/backup/upload', {
+      const d = await api<{ data: { restored: string; preRestoreSnapshot: string } }>('/api/backup/upload', {
         method: 'POST',
         body: fd,
       })
-      flash('ok', `已从上传文件恢复（恢复前快照 ${d.data.preRestoreSnapshot}）。请刷新页面。`)
+      flash('ok', `已从上传文件恢复，文件已存为备份 ${d.data.restored}（恢复前快照 ${d.data.preRestoreSnapshot}）。请刷新页面。`)
       await refresh()
     } catch (e) {
       flash('err', e instanceof Error ? e.message : '上传恢复失败')

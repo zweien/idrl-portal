@@ -11,12 +11,17 @@
  */
 
 import Database from 'better-sqlite3'
-import { existsSync, mkdirSync, readdirSync, statSync, unlinkSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { prisma, ensureWalMode } from '@/lib/db'
 
-const BACKUP_DIR = join(process.cwd(), 'prisma', 'backups')
+/**
+ * Where backups live. Defaults to <project-root>/prisma/backups; overridable
+ * so the test suite can point it at a temp dir — the default location holds
+ * real backups, and the tests create/delete/prune files in it.
+ */
+const BACKUP_DIR = process.env.BACKUPS_DIR || join(process.cwd(), 'prisma', 'backups')
 
 /** Resolve the live DB file path from the same default lib/db uses. */
 function dbPath(): string {
@@ -25,7 +30,25 @@ function dbPath(): string {
   return url.startsWith('file:') ? url.slice('file:'.length) : url
 }
 
-export type BackupTrigger = 'auto' | 'manual' | 'pre-restore'
+/**
+ * `new Date()` as the text Prisma stores in SQLite DATETIME columns —
+ * ISO-8601 UTC with an explicit offset, e.g. `2026-11-28T02:44:38.211+00:00`
+ * (the form its own writes produce). Stamps written here must look exactly
+ * like Prisma's so they read back identically and sort consistently with
+ * every other value in the column.
+ */
+function nowAsDateTimeText(): string {
+  return new Date().toISOString().replace('Z', '+00:00')
+}
+
+export type BackupTrigger = 'auto' | 'manual' | 'pre-restore' | 'upload'
+
+/**
+ * Largest backup file accepted over HTTP. The live DB is a few MB; the cap is
+ * what keeps an authenticated upload from filling the disk (or memory) — the
+ * file is buffered whole before it is written.
+ */
+export const MAX_UPLOADED_BACKUP_BYTES = 100 * 1024 * 1024
 
 export interface BackupInfo {
   filename: string
@@ -39,16 +62,33 @@ function ensureDir() {
   if (!existsSync(BACKUP_DIR)) mkdirSync(BACKUP_DIR, { recursive: true })
 }
 
-function timestamp(): string {
+function timestamp(date = new Date()): string {
   // YYYYMMDDTHHMMSS, stable for filename sorting.
-  const d = new Date()
+  const d = date
   const p = (n: number) => String(n).padStart(2, '0')
   return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}T${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`
 }
 
+// backup-20260720T030000-auto.sqlite — parse and validate share one pattern so
+// they can never disagree about which triggers exist.
+const BACKUP_NAME_RE = /^backup-(\d{8}T\d{6})-(auto|manual|pre-restore|upload)\.sqlite$/
+
+/**
+ * Filename for a new `trigger` backup. One per second per trigger: when the
+ * name is already taken (two requests inside the same second) step forward
+ * rather than silently overwrite the earlier file.
+ */
+function nextBackupFilename(trigger: BackupTrigger): string {
+  ensureDir()
+  const now = Date.now()
+  for (let addSec = 0; ; addSec++) {
+    const name = `backup-${timestamp(new Date(now + addSec * 1000))}-${trigger}.sqlite`
+    if (!existsSync(join(BACKUP_DIR, name))) return name
+  }
+}
+
 function parseFilename(filename: string): { createdAt: string; trigger: BackupTrigger } | null {
-  // backup-20260720T030000-auto.sqlite
-  const m = filename.match(/^backup-(\d{8}T\d{6})-(auto|manual|pre-restore)\.sqlite$/)
+  const m = filename.match(BACKUP_NAME_RE)
   if (!m) return null
   const ts = m[1]
   // 20260720T030000 → ISO
@@ -58,7 +98,7 @@ function parseFilename(filename: string): { createdAt: string; trigger: BackupTr
 
 /** Validate a filename is a real backup name (no path traversal). */
 export function isValidBackupName(filename: string): boolean {
-  return /^backup-\d{8}T\d{6}-(auto|manual|pre-restore)\.sqlite$/.test(filename)
+  return BACKUP_NAME_RE.test(filename)
 }
 
 /**
@@ -67,7 +107,7 @@ export function isValidBackupName(filename: string): boolean {
  */
 export async function createBackup(trigger: BackupTrigger): Promise<BackupInfo> {
   ensureDir()
-  const filename = `backup-${timestamp()}-${trigger}.sqlite`
+  const filename = nextBackupFilename(trigger)
   const dest = join(BACKUP_DIR, filename)
   const src = dbPath()
   if (!existsSync(src)) throw new Error(`DB file not found at ${src}`)
@@ -104,10 +144,10 @@ export function backupPath(filename: string): string {
   return join(BACKUP_DIR, filename)
 }
 
-/** Delete a single backup by filename. */
+/** Delete a single backup by filename (and any journal a read left beside it). */
 export function deleteBackup(filename: string): void {
   const p = backupPath(filename)
-  if (existsSync(p)) unlinkSync(p)
+  removeSqliteFile(p)
 }
 
 /**
@@ -153,10 +193,13 @@ function migrateAfterRestore(): void {
  * live decisions, so replaying its lifecycle columns over the restored rows
  * re-applies them. Rows missing from the restored DB: ApiKey rows need no
  * handling (a vanished keyHash fails the lookup, i.e. stays revoked), but
- * User rows must be re-inserted — resolveSession keeps the stale cookie role
- * for a missing row, which would resurrect a since-demoted/banned admin.
- * Tables absent from a very old snapshot (created by later migrations) carry
- * nothing.
+ * User rows must be re-inserted, or a later SSO login would recreate the
+ * account without its ban.
+ *
+ * The reverse direction is handled here too: a restored row the snapshot has
+ * NO counterpart for did not come from this install, so it is neutralised
+ * rather than trusted (keys revoked, admins demoted). Tables absent from a
+ * very old snapshot (created by later migrations) carry nothing.
  */
 function reapplyAuthLifecycle(snapshotPath: string): void {
   try {
@@ -167,6 +210,9 @@ function reapplyAuthLifecycle(snapshotPath: string): void {
         db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name = ?").get(name)
 
       let keysCarried = 0
+      const quarantinedKeys: string[] = []
+      const demotedAdmins: string[] = []
+      const knownKeyIds = new Set<string>()
       if (tableExists(snap, 'ApiKey') && tableExists(live, 'ApiKey')) {
         const reapplyKey = live.prepare(
           'UPDATE ApiKey SET revokedAt = ? WHERE id = ? AND revokedAt IS NULL',
@@ -175,21 +221,25 @@ function reapplyAuthLifecycle(snapshotPath: string): void {
           'SELECT id, revokedAt FROM ApiKey WHERE revokedAt IS NOT NULL',
         ).all() as Array<{ id: string; revokedAt: string }>
         for (const k of keys) keysCarried += reapplyKey.run(k.revokedAt, k.id).changes
+        for (const k of snap.prepare('SELECT id FROM ApiKey').all() as Array<{ id: string }>) knownKeyIds.add(k.id)
       }
       let usersCarried = 0
       let usersReinserted = 0
+      const knownLogins = new Set<string>()
       if (tableExists(snap, 'User') && tableExists(live, 'User')) {
+        // sessionsValidAfter rides along with the ban/role: a restore must not
+        // bring back cookies that were already revoked (logout / forced
+        // logout) when the backup was taken.
         const reapplyUser = live.prepare(
-          'UPDATE User SET disabledAt = ?, role = ? WHERE id = ?',
+          'UPDATE User SET disabledAt = ?, role = ?, sessionsValidAfter = ? WHERE id = ?',
         )
         const existsInLive = live.prepare('SELECT 1 FROM User WHERE id = ?')
         // Snapshot users missing from the restored DB (account created after
-        // the backup) must be re-inserted, not skipped: a vanished row makes
-        // resolveSession fall back to the stale cookie role (lib/auth-api.ts),
-        // which would resurrect a since-demoted/banned admin, and a later SSO
-        // login would recreate the account without its ban. After
-        // migrateAfterRestore both schemas are the running code's, so the
-        // column sets match; insert the snapshot row verbatim.
+        // the backup) must be re-inserted, not skipped: with no row there is
+        // nothing to carry the ban on, and a later SSO login would recreate the
+        // account without it. After migrateAfterRestore both schemas are the
+        // running code's, so the column sets match; insert the snapshot row
+        // verbatim.
         const cols = (live.pragma('table_info(User)') as Array<{ name: string }>).map(c => c.name)
         const personExists = live.prepare('SELECT 1 FROM Person WHERE id = ?')
         // Login identity is what the auth callbacks actually upsert by — the
@@ -206,14 +256,15 @@ function reapplyAuthLifecycle(snapshotPath: string): void {
           `SELECT ${cols.join(', ')} FROM User`,
         ).all() as Array<Record<string, unknown>>
         for (const u of users) {
+          if (u.provider != null && u.externalId != null) knownLogins.add(`${u.provider}\u0000${u.externalId}`)
           if (existsInLive.get(u.id)) {
-            usersCarried += reapplyUser.run(u.disabledAt, u.role, u.id).changes
+            usersCarried += reapplyUser.run(u.disabledAt, u.role, u.sessionsValidAfter ?? null, u.id).changes
           } else {
             const sameLogin = u.provider != null && u.externalId != null
               ? byLogin.get(u.provider as string, u.externalId as string) as { id: string } | undefined
               : undefined
             if (sameLogin) {
-              usersCarried += reapplyUser.run(u.disabledAt, u.role, sameLogin.id).changes
+              usersCarried += reapplyUser.run(u.disabledAt, u.role, u.sessionsValidAfter ?? null, sameLogin.id).changes
               continue
             }
             // The snapshot row may reference a Person also created after the
@@ -230,10 +281,50 @@ function reapplyAuthLifecycle(snapshotPath: string): void {
           }
         }
       }
+
+      // ── Rows only the restored DB knows ──
+      // Everything this install ever issued is in the snapshot (keys are
+      // revoked, never deleted; users are never deleted), so a restored row
+      // missing from it arrived WITH the backup file — an upload carrying a
+      // key its author knows the plaintext of, or a ready-made admin account.
+      // Left alone it grants access no admin here approved, and goes on
+      // granting it after the uploader is banned. Fail safe: revoke the key,
+      // demote the account. Either is one action for a real admin to undo.
+      // (Only when the snapshot has the table at all — otherwise "unknown"
+      // would mean every key.)
+      if (tableExists(snap, 'ApiKey') && tableExists(live, 'ApiKey')) {
+        const revoke = live.prepare('UPDATE ApiKey SET revokedAt = ? WHERE id = ? AND revokedAt IS NULL')
+        const revokedAt = nowAsDateTimeText()
+        for (const k of live.prepare('SELECT id FROM ApiKey').all() as Array<{ id: string }>) {
+          if (!knownKeyIds.has(k.id) && revoke.run(revokedAt, k.id).changes) quarantinedKeys.push(k.id)
+        }
+      }
+      if (tableExists(snap, 'User') && tableExists(live, 'User')) {
+        const knownToSnapshot = snap.prepare('SELECT 1 FROM User WHERE id = ?')
+        const demote = live.prepare("UPDATE User SET role = 'member' WHERE id = ? AND role = 'admin'")
+        const restoredUsers = live.prepare('SELECT id, provider, externalId, role FROM User').all() as Array<{
+          id: string; provider: string | null; externalId: string | null; role: string
+        }>
+        for (const u of restoredUsers) {
+          // Same id → its role/ban were just re-applied above. Same login
+          // under another id → ditto, through byLogin.
+          if (knownToSnapshot.get(u.id)) continue
+          if (u.provider != null && u.externalId != null && knownLogins.has(`${u.provider}\u0000${u.externalId}`)) continue
+          if (demote.run(u.id).changes) demotedAdmins.push(u.id)
+        }
+      }
       if (keysCarried || usersCarried || usersReinserted) {
         console.warn(
           `restore: re-applied post-backup auth lifecycle (${keysCarried} api-key revocations, ` +
             `${usersCarried} user role/ban rows, ${usersReinserted} re-inserted users) from the pre-restore snapshot`,
+        )
+      }
+      if (quarantinedKeys.length || demotedAdmins.length) {
+        // Name the rows so an admin can re-issue the ones that were legitimate.
+        console.warn(
+          'restore: neutralised access that exists only in the restored DB (unknown to this install\'s ' +
+            `pre-restore snapshot) — API keys revoked: [${quarantinedKeys.join(', ')}]; ` +
+            `admins demoted to member: [${demotedAdmins.join(', ')}]`,
         )
       }
     } finally {
@@ -279,6 +370,8 @@ export async function restoreBackup(filename: string): Promise<{ preRestore: Bac
   // Re-apply revocations/bans/demotions taken after the backup was made (the
   // snapshot tables exist only after migrations, so this must follow migrate).
   reapplyAuthLifecycle(join(BACKUP_DIR, preRestore.filename))
+  // Bring back the audit rows recorded since the backup was taken.
+  carryForwardAuditLog(join(BACKUP_DIR, preRestore.filename))
   // A restored backup may have been taken in DELETE journal mode (pre-WAL);
   // re-assert WAL so the next write doesn't block readers.
   ensureWalMode()
@@ -286,39 +379,118 @@ export async function restoreBackup(filename: string): Promise<{ preRestore: Bac
 }
 
 /**
- * Restore from an uploaded file path (already saved to disk). Validates it's a
- * real SQLite DB by opening it and reading the migrations table. Then runs the
- * same overwrite flow as restoreBackup.
+ * Carry the pre-restore audit trail over the rollback. A restore replaces
+ * AuditLog with the backup's rows, erasing every record made between the
+ * backup and the restore — including the trail of whatever an admin did
+ * right before restoring, and of the restore-worthy damage itself. The table
+ * is append-only with unique ids, so the union is exact: every snapshot row
+ * the restored table lacks is re-inserted. (Rows unique to the restored DB
+ * are left in place — they are older history that was pruned since.)
  */
-export async function restoreFromFile(uploadPath: string): Promise<{ preRestore: BackupInfo }> {
-  // Validate it's a SQLite DB with our schema (has _prisma_migrations).
-  let ok = false
+function carryForwardAuditLog(snapshotPath: string): void {
   try {
-    const test = new Database(uploadPath, { readonly: true })
-    test.prepare('SELECT 1 FROM _prisma_migrations LIMIT 1').get()
-    test.close()
-    ok = true
-  } catch {
-    ok = false
+    const snap = new Database(snapshotPath, { readonly: true })
+    const live = new Database(dbPath())
+    try {
+      const tableExists = (db: Database.Database, name: string) =>
+        db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name = ?").get(name)
+      if (!tableExists(snap, 'AuditLog') || !tableExists(live, 'AuditLog')) return
+      // After migrateAfterRestore both sides carry the running code's schema;
+      // the intersection only guards a column added by a later migration.
+      const snapCols = new Set((snap.pragma('table_info(AuditLog)') as Array<{ name: string }>).map(c => c.name))
+      const cols = (live.pragma('table_info(AuditLog)') as Array<{ name: string }>).map(c => c.name).filter(c => snapCols.has(c))
+      if (!cols.includes('id')) return
+      const rows = snap.prepare(`SELECT ${cols.join(', ')} FROM AuditLog`)
+      const exists = live.prepare('SELECT 1 FROM AuditLog WHERE id = ?')
+      const insert = live.prepare(
+        `INSERT INTO AuditLog (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`,
+      )
+      let carried = 0
+      live.transaction(() => {
+        for (const row of rows.iterate() as IterableIterator<Record<string, unknown>>) {
+          if (exists.get(row.id as string)) continue
+          insert.run(...cols.map(c => row[c] ?? null))
+          carried++
+        }
+      })()
+      if (carried) {
+        console.warn(`restore: carried ${carried} audit log rows forward from the pre-restore snapshot`)
+      }
+    } finally {
+      snap.close()
+      live.close()
+    }
+  } catch (e) {
+    // Same stance as the auth carry-forward: the restore has already
+    // succeeded and the snapshot still holds the missing rows — never fail
+    // the request here, but say so loudly.
+    console.error('post-restore audit log carry-forward failed:', e)
   }
-  if (!ok) throw new Error('上传的文件不是有效的数据库备份（缺少 _prisma_migrations 表）')
+}
 
-  const dest = dbPath()
-  const preRestore = await createBackup('pre-restore')
-  const db = new Database(uploadPath)
+/**
+ * Is `path` a SQLite file carrying our schema marker (`_prisma_migrations`)?
+ * An upload is attacker-chosen by definition and is about to be opened by
+ * better-sqlite3 and have its pages copied over the live DB, so it is opened
+ * read-only and probed BEFORE anything else happens to it.
+ */
+function isBackupFile(path: string): boolean {
+  let test: Database.Database | undefined
   try {
-    await db.backup(dest)
+    test = new Database(path, { readonly: true })
+    test.prepare('SELECT 1 FROM _prisma_migrations LIMIT 1').get()
+    return true
+  } catch {
+    return false
   } finally {
-    db.close()
+    try { test?.close() } catch { /* never opened, or already closed */ }
   }
-  // Apply any migrations the uploaded DB is missing.
-  migrateAfterRestore()
-  // Re-apply revocations/bans/demotions taken after the uploaded backup was
-  // made (post-migrate, same reasoning as restoreBackup).
-  reapplyAuthLifecycle(join(BACKUP_DIR, preRestore.filename))
-  // Re-assert WAL in case the uploaded backup predates WAL enablement.
-  ensureWalMode()
-  return { preRestore }
+}
+
+/**
+ * Keep an uploaded backup: validate it, then file it under a regular
+ * `…-upload.sqlite` name and return its info. The caller restores it with
+ * restoreBackup, like any other backup.
+ *
+ * A listed name is the point. Uploads used to land as `upload-<ms>.sqlite`,
+ * which neither listBackups() nor pruneBackups() recognised — so every upload
+ * (valid or not, however large) stayed on disk forever, invisible in the UI.
+ * Now a bad file is deleted on the spot, and a good one ages out with the rest
+ * under the normal retention setting.
+ */
+export function saveUploadedBackup(buf: Buffer): BackupInfo {
+  ensureDir()
+  // Stage under a name the listing ignores: a file that fails validation must
+  // never appear as a restorable backup, even transiently.
+  const staged = join(BACKUP_DIR, `upload-${Date.now()}-${process.pid}.sqlite`)
+  writeFileSync(staged, buf)
+  if (!isBackupFile(staged)) {
+    removeSqliteFile(staged)
+    throw new Error('上传的文件不是有效的数据库备份（缺少 _prisma_migrations 表）')
+  }
+  const filename = nextBackupFilename('upload')
+  renameSync(staged, join(BACKUP_DIR, filename))
+  // The main file has moved on; drop the journals the validation opened.
+  removeSqliteFile(staged)
+  const st = statSync(join(BACKUP_DIR, filename))
+  return { filename, sizeKb: Math.round(st.size / 1024), createdAt: parseFilename(filename)!.createdAt, trigger: 'upload' }
+}
+
+/**
+ * Remove a SQLite file together with the sidecar journals a connection may
+ * have left next to it. Every backup is a WAL-mode database, and even a
+ * read-only connection creates `-wal`/`-shm` on open without removing them on
+ * close — so a file that is validated (upload) or read (pre-restore snapshot)
+ * leaves two stragglers behind unless they are swept up too.
+ */
+function removeSqliteFile(base: string): void {
+  for (const name of [base, `${base}-journal`, `${base}-wal`, `${base}-shm`]) {
+    try {
+      if (existsSync(name)) unlinkSync(name)
+    } catch {
+      // Nothing to do: the file is already gone or still held elsewhere.
+    }
+  }
 }
 
 /** Read the configured backup retention (Setting `backup.keep`, default 7). */
