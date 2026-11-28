@@ -30,11 +30,20 @@ describe('assertSameOrigin — Bearer API key exemption', () => {
 })
 
 describe('assertSameOrigin — Sec-Fetch-Site', () => {
-  it('allows same-origin / same-site / none', () => {
-    for (const sfs of ['same-origin', 'same-site', 'none']) {
+  it('allows same-origin / none', () => {
+    for (const sfs of ['same-origin', 'none']) {
       const r = req({ host: 'portal.idrl.top', secFetchSite: sfs })
       expect(assertSameOrigin(r), sfs).toBeNull()
     }
+  })
+  it('blocks same-site (a sibling subdomain is a different origin)', () => {
+    // SameSite=Lax cookies ARE sent on same-site requests, so admitting
+    // same-site would let any host under the parent domain forge POSTs with
+    // the visitor's session (e.g. POST /api/backup/upload).
+    const r = req({ host: 'portal.idrl.top', secFetchSite: 'same-site' })
+    const res = assertSameOrigin(r)
+    expect(res).not.toBeNull()
+    expect(res!.status).toBe(403)
   })
   it('blocks cross-site', () => {
     const r = req({ host: 'portal.idrl.top', secFetchSite: 'cross-site' })

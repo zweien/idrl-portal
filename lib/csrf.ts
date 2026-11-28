@@ -13,11 +13,16 @@
  *     `Authorization` headers automatically, so a cross-site page cannot forge
  *     one. API keys are CSRF-safe by construction.
  *   - For cookie-authenticated requests, require either:
- *       a) `Sec-Fetch-Site` ∈ {same-origin, same-site, none} (modern browsers
- *          send this on every fetch; `none` = a direct user action like typing
- *          the URL), OR
+ *       a) `Sec-Fetch-Site` ∈ {same-origin, none} (modern browsers send this on
+ *          every fetch; `none` = a direct user action like typing the URL), OR
  *       b) an `Origin`/`Referer` whose host matches the request's target host
  *          (fallback for older clients / non-fetch navigations).
+ *     `same-site` is NOT enough: `SameSite=Lax` cookies ride along on any
+ *     request from the same registrable domain, so a compromised sibling
+ *     subdomain (anything under the portal's parent domain) would otherwise be
+ *     able to forge POSTs with the visitor's session — and several POST routes
+ *     are reachable without a CORS preflight (JSON bodies are parsed whatever
+ *     the content type, multipart uploads need no preflight at all).
  *   - A request with NO Origin AND NO Sec-Fetch-Site AND NO Referer is allowed
  *     only if it's a same-origin server-to-server call (rare); for browser
  *     mutations we treat absent origin metadata as suspicious and reject.
@@ -36,14 +41,15 @@ function hasBearerAuth(req: Request): boolean {
 
 /**
  * Returns true when the request is same-origin (or a direct user action) per
- * Sec-Fetch-Site, false when it's provably cross-site, and null when the
+ * Sec-Fetch-Site, false when it's provably cross-origin, and null when the
  * header is absent (caller falls back to Origin/Referer).
  */
 function secFetchSiteOk(req: Request): boolean | null {
   const v = req.headers.get('sec-fetch-site')
   if (v === null) return null
-  // 'none' = user typed the URL / bookmark; 'same-origin'/'same-site' = OK.
-  return v === 'same-origin' || v === 'same-site' || v === 'none'
+  // 'none' = a user-initiated navigation (typed URL / bookmark). 'same-site'
+  // covers sibling subdomains — a different origin — so it is rejected.
+  return v === 'same-origin' || v === 'none'
 }
 
 /** Compare an absolute Origin/Referer URL's host against the request target. */
