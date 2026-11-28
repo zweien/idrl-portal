@@ -18,18 +18,24 @@ jobs:
       DEPLOY_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || github.event.inputs.tag }}
 
     steps:
+      # Actions are pinned to commit SHAs: this job holds the SSH key for the
+      # VPS, so a hijacked mutable tag of any action here would run with it.
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Validate deployment tag
+        # The tag is pasted into a shell command on the VPS below, and a git
+        # tag name may legally contain `$()`, backticks and quotes. Only the
+        # project's release form (vX.Y.Z — see scripts/release.mjs) is ever
+        # deployable, so reject everything else before it reaches a shell.
         run: |
-          if [ -z "${DEPLOY_TAG}" ]; then
-            echo "DEPLOY_TAG is empty"
+          if [[ ! "${DEPLOY_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "DEPLOY_TAG must look like v0.11.12 (got: '${DEPLOY_TAG}')"
             exit 1
           fi
 
       - name: Deploy application
-        uses: appleboy/ssh-action@v1
+        uses: appleboy/ssh-action@0ff4204d59e8e51228ff73bce53f80d53301dee2 # v1
         with:
           host: ${{ secrets.VPS_HOST }}
           username: ${{ secrets.VPS_USER }}
