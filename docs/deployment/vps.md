@@ -15,14 +15,17 @@
 
 - Ubuntu 或 Debian 系统
 - Node.js 24 + `corepack enable`（pnpm 版本由 package.json 的 `packageManager` 字段锁定为 11.12.0）
-- 已安装 `git`、`pm2`、`nginx`、`certbot`、`build-essential`（better-sqlite3 原生编译需要）
+- 已安装 `git`、`pm2`、`nginx`、`certbot`、`build-essential`（better-sqlite3 原生编译需要）、`sqlite3`（授予首位管理员时用）
+
+> 本仓库是公开的：下面每个端口、路径和用户名外部都能看到，所以不要依赖任何「别人不知道」的假设。
+> 基础设施的真实地址（VPS IP、密钥）只放在 GitHub Secrets 里，不写进本文档。
 
 ## 第一次初始化 VPS
 
 ```bash
 # 1. 系统依赖
 apt-get update
-apt-get install -y git curl build-essential python3 nginx certbot python3-certbot-nginx
+apt-get install -y git curl build-essential python3 nginx certbot python3-certbot-nginx sqlite3
 
 # 2. Node 24（独立安装到 /opt/node24，不动系统 Node —— 系统 Node 20
 #    正在被 scheduling 使用，升级会导致它的 better-sqlite3 ABI 失配）
@@ -34,18 +37,23 @@ rm "node-${NODE_VER}-linux-x64.tar.xz"
 /opt/node24/bin/corepack enable --install-directory /opt/node24/bin
 export PATH=/opt/node24/bin:$PATH
 
-# 3. pm2（复用系统 Node 20 的全局 pm2 即可，守护进程已开机自启）
-pm2 startup   # 若尚未执行过，按输出提示执行
+# 3. 专用运行用户。门户直接面向公网：以 root 运行时，应用里任何一个漏洞
+#    都等于整台机器（连同 scheduling）失守，而部署本身并不需要 root。
+adduser --system --group --home /home/idrl --shell /bin/bash idrl
 
-# 4. 拉代码
+# 4. pm2 开机自启。pm2 守护进程按用户隔离：idrl 有自己的一份，与 root
+#    现有的（跑着 scheduling）互不影响。按输出提示以 root 执行那条命令。
+runuser -l idrl -c 'pm2 startup'
+
+# 5. 拉代码，目录归 idrl 所有
 git clone https://github.com/zweien/idrl-portal.git /opt/idrl-portal
-cd /opt/idrl-portal
-mkdir -p logs
+chown -R idrl:idrl /opt/idrl-portal
+runuser -u idrl -- mkdir -p /opt/idrl-portal/logs
 ```
 
 ### 生产环境变量
 
-编辑 `/opt/idrl-portal/.env.production`：
+编辑 `/opt/idrl-portal/.env.production`（只允许 idrl 读取：`chown idrl:idrl` + `chmod 600`）：
 
 ```env
 NODE_ENV=production
@@ -64,15 +72,12 @@ DINGTALK_BUKAO_PROCESS_CODE=""
 AUTHENTIK_ISSUER=""
 AUTHENTIK_CLIENT_ID=""
 AUTHENTIK_CLIENT_SECRET=""
-
-# 内网网段（可选）
-INTRANET_CIDRS=""
 ```
 
 说明：
 
 - `PORT` 是应用监听端口，固定 `3050`
-- `SESSION_SECRET` 生产必填，用 `openssl rand -base64 32` 生成
+- `SESSION_SECRET` 生产必填，用 `openssl rand -base64 32` 生成；不要与本地开发用的相同（轮换它会让所有登录立即失效，必要时这也是一个应急手段）
 - `.env.production` 只存在于 VPS，**不要提交到仓库**
 
 ## 配置 GitHub Actions Secrets
@@ -81,8 +86,8 @@ INTRANET_CIDRS=""
 
 | Secret | 值 |
 |---|---|
-| `VPS_HOST` | `192.227.137.51` |
-| `VPS_USER` | `root` |
+| `VPS_HOST` | VPS 的公网 IP（不要写进任何会提交的文件） |
+| `VPS_USER` | `idrl`（上面的专用运行用户，不是 root） |
 | `VPS_SSH_KEY` | 部署私钥全文（见下） |
 | `VPS_APP_DIR` | `/opt/idrl-portal` |
 | `VPS_PORT` | `22` |
@@ -95,10 +100,36 @@ INTRANET_CIDRS=""
 ssh-keygen -t ed25519 -C "github-actions-idrl-portal" -f ~/.ssh/github-actions-idrl-portal
 ```
 
-将公钥追加到 VPS 的 `/root/.ssh/authorized_keys`，私钥全文写入 GitHub Secret `VPS_SSH_KEY`。
+将公钥追加到 VPS 上 idrl 用户的 `/home/idrl/.ssh/authorized_keys`（目录权限 700、文件 600，均归 idrl 所有），
+私钥全文写入 GitHub Secret `VPS_SSH_KEY`。
 
-> root 密码不写入任何文件与仓库；配置完密钥登录后建议在 `sshd_config`
-> 中关闭密码登录（`PasswordAuthentication no`）。
+> 部署密钥只用于登录 `idrl` 这个用户。确认部署正常后，在 `sshd_config` 中关闭密码登录
+> （`PasswordAuthentication no`）并重启 sshd；建议再用 `ufw` 只放行 22 / 80 / 443。
+
+### 已在 root 下运行的服务器：迁移到 idrl
+
+一次性操作，应用会中断十几秒（只动本应用，**不要 `pm2 kill`）：
+
+```bash
+# 1. 以 root 停掉本应用，并从 root 的 pm2 列表里移除
+pm2 stop idrl-portal && pm2 delete idrl-portal && pm2 save
+
+# 2. 建用户、登记自启、接管目录（数据库、备份、上传都在目录里，一并改归属）
+adduser --system --group --home /home/idrl --shell /bin/bash idrl
+runuser -l idrl -c 'pm2 startup'      # 按提示以 root 执行输出的命令
+chown -R idrl:idrl /opt/idrl-portal
+
+# 3. 以 idrl 启动
+runuser -l idrl
+cd /opt/idrl-portal
+export PATH=/opt/node24/bin:$PATH
+export VPS_APP_DIR=/opt/idrl-portal
+pm2 start ecosystem.config.js --env production --update-env
+pm2 save
+```
+
+然后把 Secret `VPS_USER` 改成 `idrl`、部署公钥放进 idrl 的 `authorized_keys`，
+手动跑一次 `Deploy to VPS` 验证；成功后再从 root 的 `authorized_keys` 里删掉部署公钥。
 
 ## Nginx 配置
 
@@ -108,6 +139,8 @@ ssh-keygen -t ed25519 -C "github-actions-idrl-portal" -f ~/.ssh/github-actions-i
 server {
     listen 80;
     server_name portal.idrl.top;
+    # 不在响应里暴露 nginx 版本号（应用侧的 X-Powered-By 已在 next.config.mjs 关闭）
+    server_tokens off;
 
     location / {
         proxy_pass http://127.0.0.1:3050;
@@ -133,9 +166,52 @@ nginx -t && systemctl reload nginx
 certbot --nginx -d portal.idrl.top
 ```
 
+### 登录入口限流
+
+应用自身只对 API key 限流；下面两个入口不需要登录，而且每次请求都会让服务器去调用外部服务
+（钉钉免登换码接口 / Authentik）。限流放在 nginx 这一层。`limit_req_zone` 只能写在 `http` 级别，
+所以单独放一个文件：
+
+```nginx
+# /etc/nginx/conf.d/idrl-portal-limits.conf
+# 每个公网 IP 平均 2 秒 1 次，允许突发 30 次。阈值取得比较宽：整个实验室
+# 通常走同一个出口 IP，早高峰集中打开钉钉工作台也必须能过。
+limit_req_zone $binary_remote_addr zone=idrl_login:10m rate=30r/m;
+```
+
+然后在**每一个** `server { … }` 块里（certbot 会生成 80 和 443 两个，都要加）、`location /` 之前加：
+
+```nginx
+    # 钉钉端内免登：每次请求都会调用一次钉钉接口
+    location = /api/auth/dingtalk/exchange-authcode {
+        limit_req zone=idrl_login burst=30 nodelay;
+        limit_req_status 429;
+        proxy_pass http://127.0.0.1:3050;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # Authentik 登录入口
+    location = /api/auth/login/authentik {
+        limit_req zone=idrl_login burst=30 nodelay;
+        limit_req_status 429;
+        proxy_pass http://127.0.0.1:3050;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+```
+
+改完 `nginx -t && systemctl reload nginx`。`/api/auth/me` 等其余接口**不要**放进限流，
+它们每次页面加载都会被调用。
+
 ## 首次启动应用
 
+应用始终以 `idrl` 身份运行：
+
 ```bash
+runuser -l idrl        # 切到专用用户，下面的命令都在这个 shell 里执行
 cd /opt/idrl-portal
 export PATH=/opt/node24/bin:$PATH
 corepack pnpm install --frozen-lockfile
@@ -153,13 +229,36 @@ pm2 save
 - `prisma migrate deploy` 是独立进程，只需 `DATABASE_URL`，用 grep/cut 提取而不是 `source` 整个文件（避免值里的 `$` 被 shell 展开）
 - `VPS_APP_DIR` 需要导出给 pm2，否则 `ecosystem.config.js` 里的 `appDir` 会回退到默认值
 
-查看状态：
+查看状态（以 `idrl` 身份）：
 
 ```bash
 pm2 status
 pm2 logs idrl-portal
 curl -I http://127.0.0.1:3050
 ```
+
+## 授予首位管理员
+
+通过 SSO 登录只会创建 `member` 账号，没有任何接口能把人提升为管理员（提权只能在服务器上完成）。
+首位管理员这样产生：
+
+1. 自己先用钉钉登录一次门户（此时是普通成员）。
+2. 在 VPS 上查看账号。**务必以 `idrl` 身份执行**：用 root 去写 WAL 模式的数据库，
+   可能让应用失去对 `db.sqlite-wal` / `-shm` 的写权限。
+
+   ```bash
+   runuser -u idrl -- sqlite3 /opt/idrl-portal/prisma/db.sqlite \
+     "SELECT id, provider, externalId, role FROM User;"
+   ```
+
+3. 把自己的 `id` 提升为管理员，然后重新登录（角色每次请求都从数据库读取，无需重启）：
+
+   ```bash
+   runuser -u idrl -- sqlite3 /opt/idrl-portal/prisma/db.sqlite \
+     "UPDATE User SET role='admin' WHERE id='<你的用户 id>';"
+   ```
+
+之后的其他管理员都在「管理后台 → 用户管理」里授予，不需要再进服务器。
 
 ## GitHub Actions 自动部署流程
 

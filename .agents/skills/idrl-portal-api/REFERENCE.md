@@ -186,9 +186,10 @@ Body `{workstationId, personId, force?}`：
 | 状态码 | 含义 | 处理 |
 |---|---|---|
 | 400 | 校验失败 | 读 error 消息修参数 |
-| 401 | `unauthorized` 未认证 / `disabled` 被封 | 检查 key 是否带对、是否吊销（key 无效会静默回落 session → 也表现为 401） |
+| 401 | `unauthorized` 未认证，或 session 已被吊销（退出登录 / 被管理员下线）/ `disabled` 被封 | 检查 key 是否带对、是否吊销（key 无效会静默回落 session → 也表现为 401）；cookie 调用方重新登录 |
 | 403 | `forbidden` 权限不足 | 检查 key 的 scope 是否覆盖该端点 |
 | 404 | 资源不存在 | 核对 id |
+| 413 | multipart 请求体超过上限（图片 6 MB / 工位导入 5 MB / 备份上传 100 MB） | 压缩或缩小文件后重试 |
 | 429 | 限流 | 按 `Retry-After` 秒数退避后重试 |
 | 500 | 服务端错误 | error 为异常消息；同步类端点可查 SyncLog |
 

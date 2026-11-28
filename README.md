@@ -109,7 +109,9 @@ pnpm exec next dev -p 3500
 
 #### 1. Session cookie（人类用户）
 
-OAuth 登录后签发 `idrl_session`（iron-session 加密，HttpOnly，7 天）。浏览器 / 能持有 cookie 的客户端使用。每次请求回查 User 行——封禁与角色变更**即时生效**。
+OAuth 登录后签发会话 cookie（iron-session 加密，HttpOnly，7 天）。浏览器 / 能持有 cookie 的客户端使用。每次请求回查 User 行——封禁、角色变更与**会话吊销**都**即时生效**；退出登录会让该账号在**所有设备**上的会话失效。
+
+生产环境的 cookie 名是 `__Host-idrl_session`（开发环境为 `idrl_session`）：`__Host-` 前缀让浏览器拒绝任何非 Secure、非 host-only 的同名 cookie，同主域下的其他子域无法植入同名 cookie 冒充会话。两个 OAuth state cookie（`authentik_oauth_state` / `dingtalk_oauth_state`）同理。
 
 #### 2. API key（机器 agent 推荐）
 
@@ -235,8 +237,8 @@ cp -r .agents/skills/idrl-portal-api ~/.agents/skills/
 | GET | `/api/auth/login/authentik` · `/dingtalk` | 🌐 | 302 到 OAuth 授权页 |
 | GET | `/api/auth/callback/authentik` · `/dingtalk` | 🌐 | OAuth 回调（换 session） |
 | POST | `/api/auth/dev-login` | 🌐（仅非生产） | 本地登录换 session |
-| POST | `/api/auth/logout` | 🌐 | 销毁 session |
-| GET | `/api/auth/me` | 🌐 | 当前登录身份（未登录 `{user:null}`） |
+| POST | `/api/auth/logout` | 🌐 | 销毁 session，并吊销该账号的全部会话 |
+| GET | `/api/auth/me` | 🌐 | 当前登录身份（未登录 / 已封禁 / 已吊销 → `{user:null}`） |
 | GET | `/api/news` | 👤 `news:read` | 动态列表（分页/筛选） |
 | POST | `/api/news` | 🔑 `news:publish` | 创建动态（支持定时发布） |
 | PATCH · DELETE | `/api/news/:id` | 🔑 `news:publish` | 修改 / 删除动态 |
@@ -254,7 +256,7 @@ cp -r .agents/skills/idrl-portal-api ~/.agents/skills/
 | POST | `/api/personnel` | 🛡 | 创建人员档案 |
 | PATCH · DELETE | `/api/personnel/:id` | 🛡 | 修改 / 删除人员 |
 | GET | `/api/users` | 🛡 | 登录账号列表 |
-| PATCH | `/api/users/:id` | 🛡 | 改角色 / 关联人员 / 封禁 |
+| PATCH | `/api/users/:id` | 🛡 | 改角色 / 关联人员 / 封禁 / 强制下线 |
 | GET · POST | `/api/api-keys` | 🛡 | 列出 / 颁发 API 密钥 |
 | PATCH · DELETE | `/api/api-keys/:id` | 🛡 | 改密钥（含重置限流计数）/ 吊销 |
 | GET | `/api/floor-layout` | 👤 | 楼层→区域→工位全量结构 |
@@ -293,12 +295,12 @@ cp -r .agents/skills/idrl-portal-api ~/.agents/skills/
 | 端点 | 说明 |
 |---|---|
 | `GET /api/auth/providers` | → `{ "authentik": bool, "dingtalk": bool }`（只暴露布尔，不含秘密） |
-| `GET /api/auth/login/authentik` / `.../dingtalk` | 302 到授权页，种 `*_oauth_state` cookie（5 分钟）。未配置 env → 503 |
+| `GET /api/auth/login/authentik` / `.../dingtalk` | 302 到授权页，种 `*_oauth_state` cookie（5 分钟；生产环境带 `__Host-` 前缀）。未配置 env → 503 |
 | `GET /api/auth/callback/authentik?code&state` | 成功 302 → `/dashboard`（签 session）；失败 302 → `/login?error=authentik_failed`；被封禁 → `/login?error=disabled` |
 | `GET /api/auth/callback/dingtalk?authCode&state` | 同上（兼容旧参数 `code`）；error 为 `dingtalk_failed` |
 | `POST /api/auth/dev-login` | **生产 404**。Body `{ "username": "admin" }` → 200 `{ "ok": true, "role": "admin"\|"member" }` + session cookie。被封禁 → 403 |
-| `POST /api/auth/logout` | → `{ "ok": true }` |
-| `GET /api/auth/me` | → `{ "user": null }` 或 `{ "user": { "userId", "provider", "role" } }`（读 cookie，不查 DB） |
+| `POST /api/auth/logout` | → `{ "ok": true }`。除清 cookie 外，还会让该账号此前签发的所有会话 cookie 失效（含其他设备、已被复制的 cookie） |
+| `GET /api/auth/me` | → `{ "user": null }` 或 `{ "user": { "userId", "provider", "role" } }`。与其他受保护接口走同一套校验：`role` 是数据库里的当前角色，已封禁 / 已吊销的会话返回 `null` |
 
 ### 动态 `/api/news`
 
@@ -398,7 +400,7 @@ Person = {
 ### 用户（登录账号）`/api/users` — 全部 🛡
 
 - **GET** → `{ success, data: [{ id, provider, externalId, role, personId?, personName, disabledAt, createdAt, updatedAt }] }`
-- **PATCH /:id** Body（均可选）：`role: 'admin'|'member'`、`personId: string|null`（null 解绑）、`disabled: boolean`（true 封禁 / false 解封）。**不能修改自己的角色或封禁状态**（400）。→ `{ ok: true }`
+- **PATCH /:id** Body（均可选）：`role: 'admin'|'member'`、`personId: string|null`（null 解绑）、`disabled: boolean`（true 封禁 / false 解封）、`revokeSessions: boolean`（true 让该账号已签发的全部会话 cookie 立即失效，对方需重新登录；false 无操作）。**不能修改自己的角色或封禁状态**（400）；对自己执行 `revokeSessions` 等同于退出登录。→ `{ ok: true }`
 
 ### API 密钥 `/api/api-keys` — 全部 🛡
 
@@ -500,13 +502,19 @@ Query：`from`、`to`（均必填，`from <= to`）、`personId`（可选）
 
 | 端点 | 说明 |
 |---|---|
-| `GET /api/backup` | → `{ success, data: { backups: [{ filename, sizeKb, createdAt, trigger: auto\|manual\|pre-restore }], keep } }` |
+| `GET /api/backup` | → `{ success, data: { backups: [{ filename, sizeKb, createdAt, trigger: auto\|manual\|pre-restore\|upload }], keep } }` |
 | `POST /api/backup` | 手动快照（better-sqlite3 在线备份，完成后按 `backup.keep` 裁剪）→ `{ success, data: BackupInfo }` |
 | `DELETE /api/backup?filename=` | 删除单个（文件名严格校验防路径穿越）→ `{ success: true }` |
-| `POST /api/backup/restore` | Body `{ filename }`。**恢复前自动创建 pre-restore 快照**，恢复后自动 `migrate deploy` → `{ success, data: { restored, preRestoreSnapshot } }` |
+| `POST /api/backup/restore` | Body `{ filename }`。**恢复前自动创建 pre-restore 快照**，恢复后自动 `migrate deploy`，再把快照里的授权状态回放到恢复后的库上（见下方「恢复不会回滚的东西」）→ `{ success, data: { restored, preRestoreSnapshot } }` |
 | `GET /api/backup/download?filename=` | 下载 .sqlite（`application/octet-stream`） |
-| `POST /api/backup/upload` | `multipart/form-data` 字段 `file`（.sqlite）。先校验是合法备份（含 `_prisma_migrations` 表）→ 先快照再覆盖 → 同 restore 返回 |
+| `POST /api/backup/upload` | `multipart/form-data` 字段 `file`（.sqlite，请求体上限 100 MB → 超出 413）。先校验是合法备份（含 `_prisma_migrations` 表，否则 400 且不落盘）→ 存为一份正常的 `…-upload.sqlite` 备份（列表可见、按 `backup.keep` 裁剪）→ 走与 restore 相同的恢复流程 → `{ success, data: { restored, preRestoreSnapshot } }` |
 | `GET /api/export` | 业务数据 JSON 下载（`idrl-export-<date>.json`）：`{ exportedAt, schema: "idrl-portal-business-v1", tables: { floor, zone, workstation, person, newsItem, resource, category } }`。**不含** User / ApiKey / Setting / SyncLog / AuditLog / AttendanceRecord |
+
+**恢复不会回滚的东西。** 恢复是用备份文件整体覆盖数据库，但以下内容以**恢复前的快照**为准，而不是备份：
+
+- 已吊销的 API key 仍然吊销；已封禁 / 已降级的账号保持原状；备份之后新建的账号会被补回。
+- **只存在于备份里、本系统从未签发过的** API key 一律吊销，管理员账号一律降级为成员——防止通过「上传备份」植入一把知道明文的 key 或一个现成的管理员账号，并在上传者被封禁后继续有效。服务端日志会列出处理的数量；确属合法的，由管理员重新签发 / 重新授权即可。
+- 审计日志取并集：备份之后产生的记录不会因恢复而消失。
 
 ### 管理聚合 `/api/admin-data`
 
@@ -571,12 +579,14 @@ Prisma schema 见 `prisma/schema.prisma`；SQLite 文件 `prisma/db.sqlite`（gi
 
 - **API**：`app/api/*` Route Handlers，SWR hooks 消费（`lib/api.ts`）。敏感写操作走 `requireAdmin`；机器调用走带 scope 的 API 密钥（`requireScope` / `requireUserOrScope`），见 [API 参考](#-api-参考)。
 - **用户可写端点**：问题反馈（`/api/feedback`）是项目首个 member 可写路径——所有登录用户（member + admin）均可发帖/回复/删自己的，用 `requireUser()`（非 `requireAdmin`）+ 同样的 CSRF 守卫。其余写端点仍为 admin/scope 专属。
-- **认证**：iron-session 签名 cookie + middleware 路由保护。`requireUser`/`requireAdmin` 每次重查 User 行，**即时**反映封禁与角色变更（不等 7 天 cookie 过期）。
-- **CSRF**：cookie 是 `sameSite:'lax'`（挡跨站表单 POST），所有写端点额外经 `lib/csrf.ts` 的 `assertSameOrigin()` 校验 `Sec-Fetch-Site` / `Origin` / `Referer` 同源。带 `Authorization: Bearer` 的 API key 请求豁免（浏览器不会自动附带 Bearer 头，API key 天然不受 CSRF）。
-- **安全响应头**：`next.config.mjs` 的 `headers()` 对所有路由下发 HSTS / X-Frame-Options:DENY / Referrer-Policy / nosniff / Permissions-Policy / CSP。CSP `script-src 'self' 'unsafe-inline'`，配合新闻正文的 `rehype-sanitize`（移除 `<script>`/`<iframe>`/事件处理器/`javascript:` URL）形成 XSS 纵深防御。
-- **Markdown 渲染**：新闻正文用 `react-markdown` + `remark-gfm` + `rehype-raw`（解析作者内联 HTML）+ `rehype-sanitize`（过滤危险标签/属性）。作者可用 HTML 排版，但无法注入脚本。
+- **认证**：iron-session 签名 cookie + middleware 路由保护。`requireUser`/`requireAdmin` 每次重查 User 行，**即时**反映封禁、角色变更与会话吊销（不等 7 天 cookie 过期）。会话是自包含的签名值，服务端不存副本，所以吊销靠 cookie 里的签发时间 `issuedAt` 对比 `User.sessionsValidAfter`：退出登录、或管理员在用户管理里「下线」，都会让该账号此前签发的所有 cookie 失效。
+- **Cookie 名**：生产环境所有 host-only cookie 带 `__Host-` 前缀（会话 + 两个 OAuth state），浏览器据此拒绝非 Secure / 带 Domain 的同名 cookie，杜绝同主域子域的 cookie 植入。开发环境是 http，无法带前缀。
+- **CSRF**：cookie 是 `sameSite:'lax'`（挡跨站表单 POST），所有写端点额外经 `lib/csrf.ts` 的 `assertSameOrigin()` 校验 `Sec-Fetch-Site` / `Origin` / `Referer` **严格同源**——`Sec-Fetch-Site: same-site` 也会被拒绝：`Lax` cookie 在同主域的跨源请求里照样携带，放行它等于让任一兄弟子域可以借访客的会话发 POST。带 `Authorization: Bearer` 的 API key 请求豁免（浏览器不会自动附带 Bearer 头，API key 天然不受 CSRF）。
+- **安全响应头**：`next.config.mjs` 的 `headers()` 对所有路由下发 HSTS / X-Frame-Options:DENY / Referrer-Policy / nosniff / Permissions-Policy / CSP，并关闭 `X-Powered-By`。CSP `script-src 'self' 'unsafe-inline'`，配合新闻正文的 `rehype-sanitize`（移除 `<script>`/`<iframe>`/事件处理器/`javascript:` URL）形成 XSS 纵深防御。
+- **Markdown 渲染**：新闻正文用 `react-markdown` + `remark-gfm` + `rehype-raw`（解析作者内联 HTML）+ `rehype-sanitize`（过滤危险标签/属性）。作者可用 HTML 排版，但无法注入脚本；链接的 `rel` 固定为 `noopener noreferrer`，作者写 `target="_blank"` 也拿不到门户窗口的句柄。
 - **反向代理**：所有面向外部的重定向经 `lib/request-origin.ts` 的 `getRequestOrigin()`（读 `X-Forwarded-Proto/Host`，nginx 显式覆盖防 host 头注入），不得直接用 `req.url` 拼跳转。
-- **限流**：API 密钥按 key 限额（DB 行级原子计数，多实例共享），超限返回 429 + `Retry-After`。
+- **限流**：API 密钥按 key 限额（DB 行级原子计数，多实例共享），超限返回 429 + `Retry-After`。未登录的登录入口由 nginx `limit_req` 兜底（见 [部署说明](docs/deployment/vps.md#登录入口限流)）；Authentik 的 discovery 文档在进程内缓存 10 分钟，不会每次登录都去请求 IdP。
+- **请求体上限**：三个 multipart 入口（图片 6 MB、工位导入 5 MB、备份上传 100 MB）在解析前先按 `Content-Length` 拒绝（413）——`req.formData()` 会把整个请求体读进内存，事后再校验文件大小已经晚了。
 - **调度**：`instrumentation.ts` 启动注册 node-cron；任务每分钟心跳，重读 `Setting` 表的 cron 表达式（北京时间解释），改动无需重启。每个 job 有进程内互斥锁——慢任务（如考勤同步逐人写入）跑超 60s 时，下一 tick 跳过而非并发触发，避免在 SQLite 单写库上竞争。进程重启后对幂等且后果可见的 job（`publish-news`、`backup`）按 SyncLog 最近一次运行时间补漏（source 标 `catchup`）；考勤同步自带 `lastFinalizedDate` 水位自愈，不参与补漏。
 - **钉钉同步**：核心逻辑在 `lib/dingtalk-sync.ts`（route 与 scheduler 共用），access_token 缓存；`Person.role` 直接存钉钉职位原文。同步任务经 `lib/sync-task.ts` 的全局互斥注册（阶段进度 / 计数 / 计时供前端轮询与 SyncLog）；审批实例解析结果持久化于 `TripInstanceCache`（lib/trip-cache.ts），进程重启零重拉。
 - **审计**：`lib/audit.ts` 的 `logAction()` 记录全部管理写操作（fire-and-forget，不阻塞业务）；backup 任务顺带按 `auditlog.keepDays` 清理。
