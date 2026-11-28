@@ -1,6 +1,6 @@
 'use client'
 
-import Markdown from 'react-markdown'
+import Markdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import rehypeRaw from 'rehype-raw'
 import rehypeSanitize, { defaultSchema } from 'rehype-sanitize'
@@ -23,6 +23,17 @@ const sanitizeSchema = {
   },
 }
 
+// `target`/`rel` survive sanitizing, so an author can write
+// target="_blank" rel="opener" and hand the opened page a handle on the
+// portal window (reverse tabnabbing). react-markdown adds no rel of its own,
+// so pin it on every link, whatever the author asked for.
+const components: Components = {
+  // `node` is react-markdown's hast node; it is destructured only to keep
+  // it off the DOM element.
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars
+  a: ({ node, ...props }) => <a {...props} rel="noopener noreferrer" />,
+}
+
 export function MarkdownContent({ content, className }: { content: string; className?: string }) {
   return (
     <div className={cn('prose-idrl', className)}>
@@ -32,6 +43,7 @@ export function MarkdownContent({ content, className }: { content: string; class
         // dangerous nodes/attributes). Order matters: sanitizing before raw
         // would have nothing to sanitize — the HTML is still an escaped string.
         rehypePlugins={[rehypeRaw, [rehypeSanitize, sanitizeSchema]]}
+        components={components}
       >
         {content}
       </Markdown>

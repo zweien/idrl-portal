@@ -44,6 +44,20 @@ describe('MarkdownContent sanitize — dangerous content stripped', () => {
     const out = render('<style>body{background:url(javascript:1)}</style>')
     expect(out).not.toContain('<style')
   })
+
+  it('pins rel="noopener noreferrer" so a new-tab link cannot keep a window handle', () => {
+    // target/rel are allowed through the sanitizer; the author's rel must not
+    // win, or target="_blank" rel="opener" re-enables reverse tabnabbing.
+    const out = render('<a href="https://example.com" target="_blank" rel="opener">x</a>')
+    expect(out).toContain('target="_blank"')
+    expect(out).toContain('rel="noopener noreferrer"')
+    expect(out).not.toContain('rel="opener"')
+  })
+
+  it('adds rel="noopener noreferrer" to plain links too', () => {
+    const out = render('[link](https://example.com)')
+    expect(out).toContain('rel="noopener noreferrer"')
+  })
 })
 
 describe('MarkdownContent sanitize — safe content preserved', () => {

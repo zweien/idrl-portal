@@ -64,4 +64,8 @@ describe('security headers configuration', () => {
     expect(configSrc).toMatch(/isDev/)
     expect(configSrc).toMatch(/Strict-Transport-Security/)
   })
+
+  it('does not advertise the framework (X-Powered-By)', () => {
+    expect(configSrc).toMatch(/poweredByHeader:\s*false/)
+  })
 })

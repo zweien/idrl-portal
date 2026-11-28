@@ -4,7 +4,11 @@ import { NextRequest, NextResponse } from 'next/server'
 import * as XLSX from 'xlsx'
 import { prisma } from '@/lib/db'
 import { requireAdmin } from '@/lib/auth-api'
+import { rejectOversizedBody } from '@/lib/body-limit'
 import { logAction, actorFromAuth } from '@/lib/audit'
+
+/** A seat roster is a few KB; 5 MB leaves room for a very generous sheet. */
+const MAX_REQUEST_BYTES = 5 * 1024 * 1024
 
 /**
  * POST /api/floor-layout/import-assignments
@@ -19,6 +23,10 @@ export async function POST(req: NextRequest) {
   if (__csrf) return __csrf
   const auth = await requireAdmin()
   if (auth instanceof NextResponse) return auth
+
+  // Before formData() buffers the body and xlsx parses it.
+  const tooLarge = rejectOversizedBody(req, MAX_REQUEST_BYTES)
+  if (tooLarge) return tooLarge
 
   try {
     const formData = await req.formData()

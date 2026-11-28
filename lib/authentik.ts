@@ -55,8 +55,32 @@ export interface AuthentikUserInfo {
   name?: string
 }
 
-/** Fetch OIDC discovery document (caches the structure inline). */
-async function getDiscovery(config: AuthentikConfig) {
+/** The three endpoints the code flow needs from the provider's discovery document. */
+interface Discovery {
+  authorization_endpoint: string
+  token_endpoint: string
+  userinfo_endpoint: string
+}
+
+/**
+ * How long a discovery document is reused. It is static provider config (key
+ * rotation happens on the JWKS endpoint, not here), so re-fetching it per
+ * request buys nothing.
+ */
+const DISCOVERY_TTL_MS = 10 * 60 * 1000
+const discoveryCache = new Map<string, { endpoints: Discovery; expiresAt: number }>()
+
+/**
+ * Fetch — and remember — the OIDC discovery document for the issuer.
+ *
+ * The login route is unauthenticated and used to make the server call the IdP
+ * on every hit, so any anonymous visitor could turn each request into an
+ * outbound one. The document is cached per issuer; a failed or malformed
+ * fetch is never cached, so a provider outage is retried on the next request.
+ */
+async function getDiscovery(config: AuthentikConfig): Promise<Discovery> {
+  const cached = discoveryCache.get(config.issuer)
+  if (cached && cached.expiresAt > Date.now()) return cached.endpoints
   const res = await fetch(
     `${config.issuer}.well-known/openid-configuration`,
     { cache: 'no-store' },
@@ -64,11 +88,18 @@ async function getDiscovery(config: AuthentikConfig) {
   if (!res.ok) {
     throw new Error(`Authentik discovery failed: ${res.status}`)
   }
-  return res.json() as Promise<{
-    authorization_endpoint: string
-    token_endpoint: string
-    userinfo_endpoint: string
-  }>
+  const doc = await res.json() as Partial<Discovery>
+  const { authorization_endpoint, token_endpoint, userinfo_endpoint } = doc
+  if (
+    typeof authorization_endpoint !== 'string' ||
+    typeof token_endpoint !== 'string' ||
+    typeof userinfo_endpoint !== 'string'
+  ) {
+    throw new Error('Authentik discovery document is malformed')
+  }
+  const endpoints: Discovery = { authorization_endpoint, token_endpoint, userinfo_endpoint }
+  discoveryCache.set(config.issuer, { endpoints, expiresAt: Date.now() + DISCOVERY_TTL_MS })
+  return endpoints
 }
 
 /** Build the authorize redirect URL with PKCE-less code flow. */

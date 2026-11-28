@@ -5,7 +5,10 @@ import { resolveUploadPath } from '@/lib/uploads'
 
 /**
  * GET /api/uploads/[...path] — serve an uploaded image.
- * Public read (the URL is embedded in news content, which is itself public).
+ * Public read: the URL has to work wherever the news that embeds it is shown,
+ * and is unguessable (timestamp + 40 random bits). Personnel photos live in the
+ * same directory, so the file is private to the browser's own cache — `public`
+ * would additionally license shared caches (a CDN, a proxy) to store it.
  * Path traversal outside the uploads dir is rejected by resolveUploadPath.
  */
 export async function GET(_req: NextRequest, { params }: { params: Promise<{ path: string[] }> }) {
@@ -17,9 +20,9 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ pat
   return new NextResponse(stream, {
     headers: {
       'Content-Type': resolved.mime,
-      // Uploaded images are immutable (content-addressed by filename), so a
-      // long cache cuts repeated bandwidth.
-      'Cache-Control': 'public, max-age=31536000, immutable',
+      // Uploaded images are immutable (never rewritten under the same name),
+      // so a long cache cuts repeated bandwidth.
+      'Cache-Control': 'private, max-age=31536000, immutable',
     },
   })
 }

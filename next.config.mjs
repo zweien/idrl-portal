@@ -61,6 +61,9 @@ function cspHeader() {
 }
 
 const nextConfig = {
+  // No framework fingerprint in responses (nginx's own Server header is
+  // silenced with `server_tokens off` on the host).
+  poweredByHeader: false,
   images: {
     unoptimized: true,
   },

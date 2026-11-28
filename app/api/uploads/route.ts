@@ -4,8 +4,12 @@ import { writeFile } from 'node:fs/promises'
 import { mkdir } from 'node:fs'
 import { join } from 'node:path'
 import { requireScope } from '@/lib/auth-api'
+import { rejectOversizedBody } from '@/lib/body-limit'
 import { logAction, actorFromAuth } from '@/lib/audit'
 import { uploadsDir, validateImage, randomSuffix, IMAGE_TYPES, UploadValidationError } from '@/lib/uploads'
+
+/** Multipart envelope around a 5 MB image — anything larger is not a valid upload. */
+const MAX_REQUEST_BYTES = 6 * 1024 * 1024
 
 /**
  * POST /api/uploads — 上传图片（动态正文插图或人员照片）。
@@ -21,6 +25,10 @@ export async function POST(req: NextRequest) {
   if (__csrf) return __csrf
   const auth = await requireScope(req, ['news:publish', 'admin'])
   if (auth instanceof NextResponse) return auth
+
+  // Before formData() buffers the body (validateImage's 5 MB check only runs after).
+  const tooLarge = rejectOversizedBody(req, MAX_REQUEST_BYTES)
+  if (tooLarge) return tooLarge
 
   const formData = await req.formData()
   const file = formData.get('file')
