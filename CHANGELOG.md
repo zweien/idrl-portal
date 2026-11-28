@@ -5,6 +5,25 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [v0.11.23] - 2026-11-28
+
+### 新增
+
+- feat(auth): 会话可吊销——cookie 记录签发时间，登出或管理员「下线」后该账号所有已签发 cookie 立即失效；生产环境 cookie 名加 __Host- 前缀防同主域子域植入；/api/auth/me 改走统一鉴权（实时角色/封禁/吊销）
+
+### 修复
+
+- fix(api): 三个 multipart 入口按 Content-Length 前置拒绝超大请求体（413）；上传文件缓存改 private；Markdown 链接强制 rel=noopener noreferrer；Authentik discovery 进程内缓存 10 分钟；关闭 X-Powered-By
+- fix(security): 备份上传限额 100MB 并存为正式备份纳入保留策略；恢复时回放授权状态（含会话吊销时间）并保留审计日志，中和备份里来源不明的 API key 与管理员账号
+- fix(security): CSRF 仅放行 same-origin/none——SameSite=Lax cookie 会随同主域跨源请求携带，放行 same-site 等于让任一兄弟子域可借访客会话伪造 POST
+- fix(deps): next 16.2.6 → 16.4.6（修复 5 个 critical RCE 公告）、xlsx 0.18.5 → 0.20.3（SheetJS 官方源，修复原型污染/ReDoS）；layout 移除自部署无用的 Vercel Analytics
+
+### 其他
+
+- docs: 部署文档移除真实 IP/root、新增专用运行用户迁移步骤、nginx 登录入口限流、首位管理员授予流程；README/API 参考同步安全行为变化；移除无实现的 INTRANET_CIDRS
+- chore(ci): 部署 tag 加 ^v\d+\.\d+\.\d+$ 正则校验（防注入远程脚本）；全部 actions 固定到 commit SHA
+- chore(test): 测试套件强制隔离——DATABASE_URL/BACKUPS_DIR/UPLOADS_DIR 默认指向临时目录，套件不再读写开发库与真实备份（此前 scheduler 测试每次运行都会读真实库并写入 prisma/backups）
+
 ## [v0.11.22] - 2026-11-16
 
 ### 新增
